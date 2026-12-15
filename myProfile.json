@@ -1,7 +1,7 @@
 {
     "iotmSettings": {
-        "name": "IoTnew",
-        "apssid": "IoTnew",
+        "name": "ESP32_new",
+        "apssid": "ESP32_new",
         "appass": "",
         "wifirep_apchanel": 7,
         "wifirep_apip": "192.168.4.1",
