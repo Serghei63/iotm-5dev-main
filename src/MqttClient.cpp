@@ -1,0 +1,538 @@
+#include "MqttClient.h"
+#include "classes/IoTDiscovery.h"
+
+// Попытка подключения к недоступному брокеру останавливает плату на несколько секунд,
+// поэтому после каждой неудачи ждём дольше: 20, 40, 80, 160 с и далее 5 минут
+static uint8_t mqttPauseTicks = 0;  // длина текущей паузы в интервалах MQTT_RECONNECT_INTERVAL, 0 - неудач не было
+static uint8_t mqttWaitTicks = 0;   // через сколько интервалов пробовать снова
+
+static void mqttResetPause() {
+    mqttPauseTicks = 0;
+    mqttWaitTicks = 0;
+}
+
+static void mqttIncreasePause() {
+    mqttPauseTicks = mqttPauseTicks ? min(mqttPauseTicks * 2, MQTT_RECONNECT_MAX_TICKS) : 1;
+    mqttWaitTicks = mqttPauseTicks;
+}
+
+void mqttInit() {
+    mqttResetPause();  // сеть появилась заново, пробуем сразу
+    mqtt.setCallback(mqttCallback);
+    // Пока плата ждёт ответа брокера, остальное стоит. По умолчанию это до 5 секунд на соединение и ещё 15 на ответ.
+    // Меньше 3 секунд нельзя: через столько повторяется потерянный запрос соединения
+#if defined(ESP32) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    espClient.setConnectionTimeout(3500);
+#elif defined(ESP32) || defined(LIBRETINY)
+    espClient.setTimeout(4);  // здесь это секунды
+#else
+    espClient.setTimeout(3500);
+#endif
+    mqtt.setSocketTimeout(5);
+    ts.add(
+        WIFI_MQTT_CONNECTION_CHECK, MQTT_RECONNECT_INTERVAL,
+        [&](void*) {
+            if (isNetworkActive()) {
+                SerialPrint("i", F("WIFI"), "http://" + jsonReadStr(settingsFlashJson, F("ip")));
+                wifiUptimeCalc();
+                if (mqtt.connected()) {
+                    SerialPrint("i", F("MQTT"), "OK");
+                    mqttUptimeCalc();
+                    handleMqttStatus(false);
+
+                    // setLedStatus(LED_OFF);
+                } else {
+                    SerialPrint("E", F("MQTT"), F("✖ Connection lost"));
+                    handleMqttStatus(false);
+                    mqttUptime = 0;
+                    if (mqttWaitTicks) mqttWaitTicks--;
+                    if (!mqttWaitTicks) {
+                        mqttConnect();
+                        loopStatPart(F("подключение MQTT"));
+                    }
+                }
+            } else {
+#ifndef WIFI_BACKGROUND  // иначе за связью следит wifiLoop()
+                SerialPrint("E", F("WIFI"), F("✖ Lost WiFi connection"));
+                ts.remove(WIFI_MQTT_CONNECTION_CHECK);
+                wifiUptime = 0;
+                startAPMode();
+#endif
+            }
+        },
+        nullptr, true);
+}
+
+void mqttLoop() {
+    if (!isNetworkActive() || !mqtt.connected()) {
+        return;
+    }
+    mqtt.loop();
+}
+
+boolean mqttConnect() {
+    getMqttData();
+    bool res = false;
+    if (mqttServer == "") {
+        SerialPrint("E", "MQTT", F("mqttServer empty"));
+
+        handleMqttStatus(true, 6);
+
+        return res;
+    }
+    SerialPrint("i", "MQTT", F("connection started"));
+
+    SerialPrint("i", "MQTT", "broker " + mqttServer + ":" + String(mqttPort, DEC));
+    SerialPrint("i", "MQTT", "topic " + mqttRootDevice);
+
+    // setLedStatus(LED_FAST);
+
+    mqtt.setServer(mqttServer.c_str(), mqttPort);
+
+    if (!mqtt.connected()) {
+        bool connected = false;
+        if (mqttUser != "" && mqttPass != "") {
+            if (HOMEdDiscovery)
+            {
+                connected = mqtt.connect(chipId.c_str(), mqttUser.c_str(), mqttPass.c_str(), (HOMEdDiscovery->HOMEdTopic + F("/device/custom/") + nameId).c_str(), 1, true, "{\"status\":\"offline\"}");
+            }
+            else
+            {
+                connected = mqtt.connect(chipId.c_str(), mqttUser.c_str(), mqttPass.c_str(), (mqttRootDevice + "/state").c_str(), 1, true, "{\"status\":\"offline\"}");
+            }
+            SerialPrint("i", F("MQTT"), F("Go to connection with login and password"));
+        } else if (mqttUser == "" && mqttPass == "") {
+            if (HOMEdDiscovery)
+            {
+                connected = mqtt.connect(chipId.c_str(), (HOMEdDiscovery->HOMEdTopic + F("/device/custom/") + nameId).c_str(), 1, true, "{\"status\":\"offline\"}");
+            }
+            else
+            {
+                connected = mqtt.connect(chipId.c_str(), (mqttRootDevice + "/state").c_str(), 1, true, "{\"status\":\"offline\"}");
+            }
+            SerialPrint("i", F("MQTT"), F("Go to connection without login and password"));
+        } else {
+            SerialPrint("E", F("MQTT"), F("✖ Login or password missed"));
+            handleMqttStatus(true, 7);
+            return res;
+        }
+
+        if (mqtt.state() == 0) {
+            SerialPrint("i", F("MQTT"), F("✔ connected"));
+            mqttResetPause();
+            handleMqttStatus(true);
+            //   setLedStatus(LED_OFF);
+            mqttSubscribe();
+            res = true;
+        } else {
+            mqttIncreasePause();
+            SerialPrint("E", F("MQTT"), String(F("🡆 Could't connect, retry in ")) + String(mqttWaitTicks * (MQTT_RECONNECT_INTERVAL / 1000)) + "s");
+            handleMqttStatus(true);
+            //  setLedStatus(LED_FAST);
+        }
+    }
+    return res;
+}
+
+void mqttDisconnect() {
+    SerialPrint("i", F("MQTT"), F("disconnected"));
+    mqtt.disconnect();
+}
+
+void mqttReconnect() {
+    mqttResetPause();  // переподключение по команде пользователя
+    mqttDisconnect();
+    mqttConnect();
+}
+
+bool mqttIsConnect(){
+    return mqtt.connected();
+}
+
+void getMqttData() {
+    mqttServer = jsonReadStr(settingsFlashJson, F("mqttServer"));
+    mqttPort = jsonReadInt(settingsFlashJson, F("mqttPort"));
+    mqttUser = jsonReadStr(settingsFlashJson, F("mqttUser"));
+    mqttPass = jsonReadStr(settingsFlashJson, F("mqttPass"));
+    mqttPrefix = jsonReadStr(settingsFlashJson, F("mqttPrefix"));
+    if (jsonReadInt(settingsFlashJson, F("HOMEd_names"))){
+    nameId = jsonReadStr(settingsFlashJson, F("name"));}
+    else{nameId = getChipId();}
+    mqttRootDevice = mqttPrefix + "/" + chipId;
+}
+
+void mqttSubscribe() {
+    SerialPrint("i", F("MQTT"), F("subscribed"));
+    SerialPrint("i", F("MQTT"), mqttRootDevice);
+    if (mqttPrefix != "") mqtt.subscribe(mqttPrefix.c_str());  // за подписку на пустой топик брокер может разорвать соединение
+    mqtt.subscribe((mqttRootDevice + F("/+/control")).c_str());
+    mqtt.subscribe((mqttRootDevice + "/update").c_str());
+
+    if (sysConfig.mqttin) {
+        mqtt.subscribe((mqttPrefix + F("/+/+/event/#")).c_str());
+        mqtt.subscribe((mqttPrefix + F("/+/+/order/#")).c_str());
+        mqtt.subscribe((mqttPrefix + "/+/+/info").c_str());
+    }
+    for (std::list<IoTItem*>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it) {
+        if ((*it)->getSubtype() == "ExternalMQTT") {
+            String tmps = (*it)->getMqttExterSub();
+            if (tmps != ""){
+                mqtt.subscribe(tmps.c_str());
+                SerialPrint("i", F("MQTT"), (String(F("subscribed external ")) + tmps).c_str());
+            }
+        }
+    }
+    // пока связи не было, значения до брокера не доходили: при следующем обновлении отправляем их заново
+    for (std::list<IoTItem*>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it) (*it)->forgetSentStatus();
+
+    if(HOMEdDiscovery)
+        HOMEdDiscovery->mqttSubscribeDiscovery();
+    if(HADiscovery)
+        HADiscovery->mqttSubscribeDiscovery();
+        // оттправляем все статусы
+    if(HOMEdDiscovery || HADiscovery)
+    {
+        for (std::list<IoTItem *>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it)
+        {
+            if ((*it)->iAmLocal)
+            {
+                publishStatusMqtt((*it)->getID(), (*it)->getValue());
+                (*it)->onMqttWsAppConnectEvent();
+            }
+        }
+    }
+}
+
+void mqttSubscribeExternal(String topic, bool usePrefix) {
+
+    // SerialPrint("i", F("MQTT"), mqttRootDevice);
+    String _sb_topic = topic;
+    if (usePrefix)
+    {
+        _sb_topic = mqttPrefix + "/" + topic;
+    }
+    mqtt.subscribe(_sb_topic.c_str());
+
+    SerialPrint("i", F("MQTT"), (String(F("subscribed external ")) + _sb_topic).c_str());
+}
+
+// Часть топика после префикса: <mqttPrefix>/<chipId>/<id>/..., index 0 - chipId, 1 - id элемента.
+// Считаем от префикса, т.к. он может быть пустым, без ведущего "/" или из нескольких уровней
+static String topicPart(const String& topic, int index) {
+    String prefix = mqttPrefix + "/";
+    if (topic.startsWith(prefix)) return selectFromMarkerToMarker(topic.substring(prefix.length()), "/", index);
+    return selectFromMarkerToMarker(topic, "/", index + 2);
+}
+
+// Свой элемент без признака global закрыт для сети: одинаковые ID на разных устройствах не мешают друг другу.
+// Элемента нет или он global - сетевые данные с таким ID принимаются
+static bool isPrivateItem(const String& id) {
+    IoTItem* item = findIoTItem(id);
+    return item && item->iAmLocal && !item->isGlobal();
+}
+
+void mqttCallback(char* topic, uint8_t* payload, size_t length) {
+    String topicStr = String(topic);
+    // SerialPrint("i", "=>MQTT", topicStr);
+    String payloadStr;
+    payloadStr.reserve(length + 1);
+    for (size_t i = 0; i < length; i++) {
+        payloadStr += (char)payload[i];
+    }
+
+    // генерация события прихода mqtt сообщения в модуле
+    for (std::list<IoTItem*>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it) {
+        (*it)->onMqttRecive(topicStr, payloadStr);
+    }
+
+    if (payloadStr.startsWith("HELLO")) {
+        SerialPrint("i", F("MQTT"), F("Full update"));
+
+        // публикация всех виджетов
+        publishWidgets();
+
+        // публикация всех статус сообщений при подключении приложения и генерация события подключения приложения в модулях
+        for (std::list<IoTItem*>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it) {
+            if ((*it)->iAmLocal) {
+                publishStatusMqtt((*it)->getID(), (*it)->getValue());
+                (*it)->onMqttWsAppConnectEvent();
+            }
+        }
+
+        // отправка данных графиков - данный код будет оптимизирован после завершения написания приложения с новыми графиками
+        for (std::list<IoTItem*>::iterator it = IoTItems.begin(); it != IoTItems.end(); ++it) {
+            if ((*it)->getSubtype() == "Loging" || "LogingDaily") {
+                (*it)->setPublishDestination(TO_MQTT);
+                (*it)->publishValue();
+            }
+        }
+
+#ifdef GATE_MODE
+        publishTimes();
+#endif
+#ifdef EnableLogging
+        choose_log_date_and_send();
+#endif
+    }
+
+    else if (topicStr.indexOf(F("control")) != -1) {
+        String key = topicPart(topicStr, 1);
+
+        String valueIfJson = "";  // проверяем формат, если json то берем статус, иначе - как есть
+        if (!jsonRead(payloadStr, F("status"), valueIfJson, false))
+            generateOrder(key, payloadStr);
+        else
+            generateOrder(key, valueIfJson);
+
+        SerialPrint("i", F("=>MQTT"), String(F("Msg from iotmanager app: ")) + key + " " + payloadStr);
+    }
+
+    // здесь мы получаем события с других устройств, которые потом проверяются в сценариях этого устройства
+    else if (topicStr.indexOf("event") != -1) {
+        if (!sysConfig.mqttin) {
+            return;
+        }
+        if (topicStr.indexOf(chipId) == -1) {
+            String devId = topicPart(topicStr, 0);
+            String id = topicPart(topicStr, 1);
+            if (isPrivateItem(id)) return;
+            analyzeMsgFromNet(payloadStr, id);
+            // SerialPrint("i", F("=>MQTT"), "Received event from other device: '" + devId + "' " + id + " " + valAsStr);
+        }
+    }
+
+    // здесь мы получаем прямые команды которые сразу выполнятся на этом устройстве
+    // необходимо для тех кто хочет управлять своим устройством из mqtt
+    else if (topicStr.indexOf("order") != -1) {
+        if (!sysConfig.mqttin) {
+            return;
+        }
+        String devId = topicPart(topicStr, 0);
+        String id = topicPart(topicStr, 1);
+        // команда для другого устройства не должна включить наш элемент с таким же именем
+        if (devId != chipId && isPrivateItem(id)) return;
+        generateOrder(id, payloadStr);
+        SerialPrint("i", F("=>MQTT"), String(F("Received direct order ")) + id + " " + payloadStr);
+    }
+}
+
+// Заголовок сообщения, данные которого отправляются частями. Топик библиотека копирует в свой буфер без проверки,
+// а длину сообщения хранит в 16 битах, поэтому проверяем сами
+static bool publishBegin(const String& topic, size_t length, bool retained) {
+    if (!mqtt.connected()) return false;
+    if (topic.length() + MQTT_MAX_HEADER_SIZE + 2 > mqtt.getBufferSize() || topic.length() + length + 2 > 65535) {
+        SerialPrint("E", F("MQTT"), String(F("message too long: ")) + topic + " " + String(length));
+        return false;
+    }
+    return mqtt.beginPublish(topic.c_str(), length, retained);
+}
+
+// Сообщение ушло не целиком: брокер примет следующие пакеты за его продолжение, соединение нужно начать заново
+static void publishBroken() {
+    SerialPrint("E", F("MQTT"), F("message sent partially, reconnect"));
+    espClient.stop();
+}
+
+// Короткое сообщение уходит одним пакетом, длинное (не помещается в буфер библиотеки) - потоком
+boolean publish(const String& topic, const String& data, bool retained) {
+    if (MQTT_MAX_HEADER_SIZE + 2 + topic.length() + data.length() <= mqtt.getBufferSize()) {
+        if (!mqtt.connected()) return false;
+        if (mqtt.publish(topic.c_str(), (const uint8_t*)data.c_str(), data.length(), retained)) return true;
+        publishBroken();  // в буфер сообщение помещалось, значит, оборвалось при отправке
+        return false;
+    }
+    if (!publishBegin(topic, data.length(), retained)) return false;
+    if (mqtt.write((const uint8_t*)data.c_str(), data.length()) != data.length()) {
+        publishBroken();
+        return false;
+    }
+    return mqtt.endPublish();
+}
+
+boolean publishData(const String& topic, const String& data) {
+    String path = mqttRootDevice + "/" + topic;
+    if (!publish(path, data)) {
+        SerialPrint("E", F("MQTT"), F("on publish data"));
+        return false;
+    }
+    return true;
+}
+
+boolean publishChartMqtt(const String& topic, const String& data) {
+    String path = mqttRootDevice + "/" + topic + "/status";
+    if (!publish(path, data)) {
+        SerialPrint("E", F("MQTT"), F("on publish chart"));
+        return false;
+    }
+    return true;
+}
+
+boolean publishStatusMqtt(const String& topic, const String& data) {
+    if (HOMEdDiscovery)
+    {
+        HOMEdDiscovery->publishStatusHOMEd(topic, data);
+    }
+    if (!mqtt.connected()) return false;  // не тратим память на сообщение, которое некуда отправить
+    String path = mqttRootDevice + "/" + topic + "/status";
+    String json;
+    json.reserve(data.length() + 16);
+    json += F("{\"status\":");
+    jsonAppendString(json, data);
+    json += '}';
+    return publish(path, json);
+}
+
+boolean publishJsonMqtt(const String& topic, const String& json) {
+    String path = mqttRootDevice + "/" + topic + "/status";
+    return publish(path, json);
+}
+
+boolean publishEvent(const String& topic, const String& data) {
+    String path = mqttRootDevice + "/" + topic + "/event";
+    return publish(path, data);
+}
+
+void publishWidgets() {
+    auto file = seekFile(F("layout.json"));
+    if (!file) {
+        SerialPrint("E", F("MQTT"), F("no file layout.json"));
+        return;
+    }
+    // Виджеты читаем по одному: весь файл в памяти занимал бы вдвое больше своего размера
+    file.setTimeout(0);  // данные файла доступны сразу, ждать их не нужно
+    DynamicJsonDocument doc(2048);
+    if (file.find("[")) {
+        do {
+            while (file.available() && isspace(file.peek())) file.read();
+            if (file.peek() != '{') break;  // список пуст или закончился
+            DeserializationError error = deserializeJson(doc, file);
+            if (error) {
+                SerialPrint("E", F("MQTT"), error.f_str());
+                jsonWriteInt(errorsHeapJson, F("jse3"), 1);  // Ошибка чтения json файла с виджетами при отправки в mqtt
+                break;
+            }
+            publishData("config", doc.as<String>());
+            yield();
+        } while (file.findUntil(",", "]"));
+    }
+    file.close();
+}
+
+bool publishChartFileToMqtt(String path, String id, int maxCount) {
+    File configFile = FileFS.open(path, FILE_READ);
+    if (!configFile) {
+        SerialPrint("E", F("Loging"), path + F(" file reading error, json not created, return"));
+        return false;
+    }
+    size_t size = configFile.size();
+    // точки в файле записаны через запятую, последняя запятая лишняя
+    if (size && configFile.seek(size - 1) && configFile.peek() == ',') size--;
+    configFile.seek(0);
+
+    String head = String(F("{\"maxCount\":")) + String(maxCount) + F(",\"topic\":\"") + mqttRootDevice + "/" + id + F("\",\"status\":[");
+    static const char tail[] = "]}";
+    size_t total = head.length() + size + strlen(tail);
+    SerialPrint("i", "Loging", String(F("json size: ")) + String(total));
+
+    // отправляем частями, чтобы не держать весь график в памяти
+    if (!publishBegin(mqttRootDevice + "/" + id + "/status", total, false)) {
+        configFile.close();
+        SerialPrint("E", F("MQTT"), F("on publish chart"));
+        return false;
+    }
+    bool ok = mqtt.write((const uint8_t*)head.c_str(), head.length()) == head.length();
+    uint8_t buf[256];
+    while (ok && size) {
+        size_t part = configFile.read(buf, size < sizeof(buf) ? size : sizeof(buf));
+        ok = part > 0 && part <= size && mqtt.write(buf, part) == part;
+        size -= ok ? part : 0;
+    }
+    configFile.close();
+    ok = ok && mqtt.write((const uint8_t*)tail, strlen(tail)) == strlen(tail);
+    if (!ok) {
+        publishBroken();
+        return false;
+    }
+    return mqtt.endPublish();
+}
+
+// void handleMqttStatus(bool send) {
+//     String stateStr = getStateStr(mqtt.state());
+//     // Serial.println(stateStr);
+//     jsonWriteStr_(errorsHeapJson, F("mqtt"), stateStr);
+//     if (!send) sendStringToWs("errors", errorsHeapJson, -1);
+// }
+
+void handleMqttStatus(bool send, int state) {
+    if (state == -1) {
+            state = mqtt.state();
+    }
+    String stateStr = getStateStr(state);
+    // Serial.println(stateStr);
+    jsonWriteStr_(errorsHeapJson, F("mqtt"), stateStr);
+    if (!send) sendStringToWs("errors", errorsHeapJson, -1);
+}
+
+const String getStateStr(int e) {
+    switch (e) {
+        case -4:  // Нет ответа от сервера
+        return F("e1");
+        break;
+        case -3:  // Соединение было разорвано
+        return F("e2");
+        break;
+        case -2:  // Ошибка соединения. Обычно возникает когда неверно указано название сервера MQTT
+        return F("e3");
+        break;
+        case -1:  // Клиент был отключен
+        return F("e4");
+        break;
+        case 0:  // подключено
+        return F("e5");
+        break;
+        case 1:  // Ошибка версии
+        return F("e6");
+        break;
+        case 2:  // Отклонен идентификатор
+        return F("e7");
+        break;
+        case 3:  // Не могу установить соединение
+        return F("e8");
+        break;
+        case 4:  // Неправильное имя пользователя/пароль
+        return F("e9");
+        break;
+        case 5:  // Не авторизован для подключения
+        return F("e10");
+        break;
+        case 6:  // Название сервера пустое
+        return F("e11");
+        break;
+        case 7:  // Имя пользователя или пароль пустые
+        return F("e12");
+        break;
+        case 8:  // Подключение в процессе
+        return F("e13");
+        break;
+    default:
+        return F("unk");
+        break;
+    }
+}
+
+// Время с последнего подключения. Когда связь пропадает, счётчик обнуляется, и отсчёт начинается заново
+static void uptimeCalc(unsigned long& uptime, unsigned long& since) {
+    if (!uptime) since = millis();
+    uptime = millis() - since;
+    if (!uptime) uptime = 1;
+}
+
+void mqttUptimeCalc() {
+    static unsigned long since;
+    uptimeCalc(mqttUptime, since);
+}
+
+void wifiUptimeCalc() {
+    static unsigned long since;
+    uptimeCalc(wifiUptime, since);
+}
